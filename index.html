@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>惊天魔盗团 - 雨滴控制台</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #050505; /* 深黑背景 */
+            font-family: 'Courier New', Courier, monospace;
+        }
+
+        /* 隐藏原始摄像头画面，只用于计算 */
+        #webcam {
+            position: absolute;
+            top: 0;
+            left: 0;
+            visibility: hidden;
+            width: 1px;
+            height: 1px;
+        }
+
+        /* 调试/状态显示面板 */
+        #hud {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: rgba(0, 255, 255, 0.7);
+            z-index: 10;
+            pointer-events: none;
+        }
+
+        #hud h1 {
+            margin: 0;
+            font-size: 24px;
+            text-shadow: 0 0 10px rgba(0, 255, 255, 0.5);
+        }
+
+        #status {
+            font-size: 18px;
+            margin-top: 10px;
+            font-weight: bold;
+        }
+
+        /* 加载动画 */
+        #loader {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-size: 20px;
+            text-align: center;
+        }
+
+        canvas {
+            display: block;
+        }
+    </style>
+</head>
+<body>
+
+<div id="loader">正在初始化神经控制链接...<br>(请允许摄像头权限)</div>
+
+<div id="hud">
+    <h1>RAINS CONTROL SYSTEM</h1>
+    <div id="status">系统等待中...</div>
+    <div style="font-size: 12px; margin-top: 5px; opacity: 0.6;">
+        [空闲] 下落 | [张开手掌] 静止 | [食指指天] 倒流
+    </div>
+</div>
+
+<video id="webcam" playsinline></video>
+<canvas id="canvas"></canvas>
+
+<script type="module">
+    import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/vision_bundle.js";
+
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const video = document.getElementById('webcam');
+    const statusEl = document.getElementById('status');
+    const loader = document.getElementById('loader');
+
+    // --- 1. 雨滴系统 ---
+    let width = window.innerWidth;
+    let height = window.innerHeight;
+    canvas.width = width;
+    canvas.height = height;
+
+    const drops = [];
+    const numDrops = 800; // 雨滴数量
+
+    // 核心时间控制变量
+    let timeSpeed = 1.0;     // 当前实际速度
+    let targetSpeed = 1.0;   // 目标速度（根据手势变化）
+
+    class Drop {
+        constructor() {
+            this.init(true);
+        }
+
+        init(randomY = false) {
+            this.x = Math.random() * width;
+            // randomY 为 true 时初始化在屏幕任意位置，否则在顶部或底部
+            this.y = randomY ? Math.random() * height : (targetSpeed > 0 ? -20 : height + 20);
+            this.z = Math.random() * 0.5 + 0.5; // 深度，决定大小和速度
+            this.length = Math.random() * 20 + 10;
+            this.baseSpeed = Math.random() * 10 + 15; // 基础下落速度
+            this.opacity = Math.random() * 0.5 + 0.1;
+        }
+
+        update() {
+            // 物理计算：位置 += 基础速度 * 深度系数 * 时间流速
+            this.y += this.baseSpeed * this.z * timeSpeed;
+
+            // 边界循环处理
+            if (timeSpeed > 0) { // 下落时
+                if (this.y > height) {
+                    this.x = Math.random() * width;
+                    this.y = -this.length;
+                }
+            } else if (timeSpeed < 0) { // 倒流时
+                if (this.y < -this.length) {
+                    this.x = Math.random() * width;
+                    this.y = height;
+                }
+            }
+        }
+
+        draw() {
+            ctx.beginPath();
+            ctx.strokeStyle = `rgba(174, 216, 255, ${this.opacity})`;
+            ctx.lineWidth = 1.5 * this.z;
+            ctx.moveTo(this.x, this.y);
+            ctx.lineTo(this.x, this.y + this.length * this.z); // 长度也受深度影响
+            ctx.stroke();
+        }
+    }
+
+    // 初始化雨滴
+    for (let i = 0; i < numDrops; i++) {
+        drops.push(new Drop());
+    }
+
+    // --- 2. 视觉效果逻辑 (Lerp) ---
+    // 线性插值函数，用于平滑数值过渡
+    function lerp(start, end, amt) {
+        return (1 - amt) * start + amt * end;
+    }
+
+    function animate() {
+        // 清空画布 (带一点拖影效果会更像电影，但这里为了清晰用全清空)
+        ctx.clearRect(0, 0, width, height);
+
+        // 关键：平滑过渡速度
+        // 每次循环只向目标速度靠近 5%，产生惯性效果
+        timeSpeed = lerp(timeSpeed, targetSpeed, 0.05);
+
+        // 更新并绘制所有雨滴
+        for (let drop of drops) {
+            drop.update();
+            drop.draw();
+        }
+
+        requestAnimationFrame(animate);
+    }
+
+    // --- 3. MediaPipe 手势识别 ---
+    let handLandmarker = undefined;
+    let lastVideoTime = -1;
+
+    async function setupMediaPipe() {
+        const vision = await FilesetResolver.forVisionTasks(
+            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm"
+        );
+
+        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: {
+                modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+                delegate: "GPU"
+            },
+            runningMode: "VIDEO",
+            numHands: 1
+        });
+
+        startWebcam();
+    }
+
+    function startWebcam() {
+        navigator.mediaDevices.getUserMedia({ video: true }).then((stream) => {
+            video.srcObject = stream;
+            video.addEventListener("loadeddata", () => {
+                loader.style.display = "none"; // 隐藏加载提示
+                animate(); // 启动动画
+                detectWebcam(); // 启动识别
+            });
+        });
+    }
+
+    async function detectWebcam() {
+        let nowInMs = Date.now();
+        if (video.currentTime !== lastVideoTime) {
+            lastVideoTime = video.currentTime;
+            const results = handLandmarker.detectForVideo(video, nowInMs);
+
+            if (results.landmarks.length > 0) {
+                const landmarks = results.landmarks[0];
+                processGestures(landmarks);
+            } else {
+                // 没有手的时候，恢复正常下落
+                targetSpeed = 1.0;
+                statusEl.innerText = "状态: 自由落体 (无目标)";
+                statusEl.style.color = "white";
+            }
+        }
+        window.requestAnimationFrame(detectWebcam);
+    }
+
+    // --- 4. 核心手势逻辑 ---
+    function processGestures(landmarks) {
+        // 简单逻辑判断手指状态
+        // 拇指判断比较特殊（X轴），其他四指判断Y轴
+        const isThumbOpen = landmarks[4].x < landmarks[3].x; // 假设右手，左手需反转，这里做简化
+
+        // 判断手指是否伸直：指尖(TIP) 在 指关节(PIP) 的上方 (Y轴数值更小)
+        const isIndexOpen = landmarks[8].y < landmarks[6].y;
+        const isMiddleOpen = landmarks[12].y < landmarks[10].y;
+        const isRingOpen = landmarks[16].y < landmarks[14].y;
+        const isPinkyOpen = landmarks[20].y < landmarks[18].y;
+
+        // 统计伸出的手指数量 (拇指简单处理，主要看其他四指)
+        let extendedFingers = 0;
+        if (isIndexOpen) extendedFingers++;
+        if (isMiddleOpen) extendedFingers++;
+        if (isRingOpen) extendedFingers++;
+        if (isPinkyOpen) extendedFingers++;
+
+        // --- 状态机映射 ---
+
+        // 1. 五指张开 (>=4指) -> 静止
+        if (extendedFingers >= 4) {
+            targetSpeed = 0.05; // 留一点点微动，比完全静止更像电影里的悬停
+            statusEl.innerText = "状态: 绝对领域 (静止)";
+            statusEl.style.color = "#00f3ff"; // 青色
+        }
+        // 2. 只有食指 (或者食指+中指) -> 倒流/升格
+        else if (isIndexOpen && !isRingOpen && !isPinkyOpen) {
+            targetSpeed = -0.6; // 倒流速度稍微慢一点，看起来更有质感
+            statusEl.innerText = "状态: 时间逆行 (升格)";
+            statusEl.style.color = "#ff3333"; // 红色
+        }
+        // 3. 握拳或其他 -> 正常下落
+        else {
+            targetSpeed = 1.0;
+            statusEl.innerText = "状态: 自由落体";
+            statusEl.style.color = "white";
+        }
+    }
+
+    // 处理窗口大小改变
+    window.addEventListener('resize', () => {
+        width = window.innerWidth;
+        height = window.innerHeight;
+        canvas.width = width;
+        canvas.height = height;
+    });
+
+    // 启动程序
+    setupMediaPipe();
+
+</script>
+</body>
+</html>
